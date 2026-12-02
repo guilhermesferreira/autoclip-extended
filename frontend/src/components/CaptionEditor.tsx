@@ -80,6 +80,7 @@ export function CaptionEditor({
             />
           ) : (
             <button
+              style={{ marginInlineEnd: /^[,.!?;:]/.test(words[index + 1]?.text.trim() ?? "") ? 0 : "0.28em" }}
               key={index}
               onClick={() => {
                 setDraft(word.text)

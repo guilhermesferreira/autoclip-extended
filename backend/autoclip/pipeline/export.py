@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import textwrap
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import ExportSettings
@@ -56,6 +58,22 @@ class ExportRequest:
     style: CaptionStyle
     ratio: str = "9:16"
     burn_captions: bool = True
+    title: str = ""
+    caption_scale: int = 100
+    overlay_text: str = ""
+    overlay_position: str = "default"
+    overlay_style: str = "default"
+    overlay_opacity: int = 100
+    overlay_scale: int = 100
+    watermark_png: bytes | None = None
+    watermark_position: str = "bottom-right"
+    watermark_opacity: int = 100
+    watermark_scale: int = 100
+    overlay_xy: tuple[int, int] | None = None
+    watermark_xy: tuple[int, int] | None = None
+    caption_xy: tuple[int, int] | None = None
+    caption_color: str | None = None
+    overlay_color: str | None = None
 
     @property
     def duration_s(self) -> float:
@@ -82,6 +100,48 @@ def output_filename(title: str, ratio: str) -> str:
 # --------------------------------------------------------------------------
 # Filtergraph construction
 # --------------------------------------------------------------------------
+
+
+def _layer_coordinates(
+    position: str,
+    width: str,
+    height: str,
+    layer_w: str,
+    layer_h: str,
+    margin: float,
+    xy: tuple[int, int] | None = None,
+) -> tuple[str, str]:
+    if position == "custom":
+        # The coordinates measure how far the object can move inside the frame.
+        x, y = xy if xy is not None else (5000, 5000)
+        return f"({width}-{layer_w})*{x}/10000", f"({height}-{layer_h})*{y}/10000"
+    vertical, horizontal = position.split("-", 1)
+    x = {
+        "left": f"{width}*{margin}",
+        "center": f"({width}-{layer_w})/2",
+        "right": f"{width}-{layer_w}-{width}*{margin}",
+    }[horizontal]
+    y = {
+        "top": f"{height}*{margin}",
+        "middle": f"({height}-{layer_h})/2",
+        "bottom": f"{height}-{layer_h}-{height}*{margin}",
+    }[vertical]
+    return x, y
+
+
+def _overlay_preset(request: ExportRequest) -> CaptionStyle | None:
+    return (
+        None
+        if request.overlay_style == "default"
+        else captions_module.get_style(request.overlay_style)
+    )
+
+
+def _overlay_font_size(request: ExportRequest) -> int:
+    width, height = ratio_dimensions(request.ratio)
+    style = _overlay_preset(request)
+    base = height * 0.029 if style is None else min(height * style.size_ratio, width * 0.095)
+    return max(1, round(base * request.overlay_scale / 100))
 
 
 def build_video_filtergraph(
@@ -119,6 +179,21 @@ def build_video_filtergraph(
             parts.extend(_fit_chain(source_label, index, out_w, out_h))
             continue
 
+        if segment.facecam:
+            face = segment.facecam
+            face_w = (round(out_w * 0.36) // 8) * 8
+            face_h = face_w * 3 // 4
+            parts.extend(
+                [
+                    f"{source_label}split=2[game{index}][cam{index}]",
+                    f"[game{index}]{segment_crop_filter(segment)},scale={out_w}:{out_h}:flags=lanczos,setsar=1[g{index}]",
+                    f"[cam{index}]crop={face.width}:{face.height}:{face.x}:{face.y},"
+                    f"scale={face_w}:{face_h}:flags=lanczos,setsar=1[f{index}]",
+                    f"[g{index}][f{index}]overlay=W-w-W*0.04:H*0.04,format=yuv420p[v{index}]",
+                ]
+            )
+            continue
+
         chain = [segment_crop_filter(segment)]
         if segment.zoom > 0:
             chain.append(_zoom_filter(segment.zoom, out_w, out_h))
@@ -136,9 +211,68 @@ def build_video_filtergraph(
     if request.burn_captions and subtitle_name is not None:
         # Bare relative names — ffmpeg runs with its cwd set to the render
         # workspace, so there is nothing here that needs escaping.
-        parts.append(f"{current}ass=filename={subtitle_name}:fontsdir={fonts_name}[vout]")
-    else:
-        parts.append(f"{current}null[vout]")
+        parts.append(f"{current}ass=filename={subtitle_name}:fontsdir={fonts_name}[captioned]")
+        current = "[captioned]"
+
+    if request.overlay_text and request.overlay_opacity:
+        if request.overlay_position == "default":
+            x, y = "(w-tw)/2", "h*.46" if request.ratio == "16:9" else "h*.38"
+        else:
+            x, y = _layer_coordinates(
+                request.overlay_position, "w", "h", "tw", "th", 0.05, request.overlay_xy
+            )
+        style = _overlay_preset(request)
+        opacity = request.overlay_opacity / 100
+        font = "fontfile=overlay-font.ttf" if style and style.font_path.is_file() else "font=Sans"
+        fill = request.overlay_color or (
+            ((style.accent or style.primary) if style.animation == "karaoke" else style.primary)
+            if style
+            else "#FFFFFF"
+        )
+        border = style.outline if style else "#000000"
+        border_width = (
+            style.outline_width * out_h / captions_module.REFERENCE_HEIGHT if style else 2
+        )
+        border_width = round(border_width * request.overlay_scale / 100)
+        line_spacing = max(1, round(6 * request.overlay_scale / 100))
+        box = ""
+        if style and style.boxed:
+            background_opacity = opacity * (1 - style.box_alpha / 255)
+            box = (
+                f":box=1:boxcolor=0x{style.box_colour[1:]}@{background_opacity:.4f}"
+                f":boxborderw={line_spacing}"
+            )
+        parts.append(
+            f"{current}drawtext=textfile=overlay.txt:expansion=none:{font}:fontcolor=0x{fill[1:]}@{opacity}:"
+            f"fontsize={_overlay_font_size(request)}:borderw={border_width}:bordercolor=0x{border[1:]}@{opacity}:"
+            f"line_spacing={line_spacing}:x={x}:y={y}{box}[withtext]"
+        )
+        current = "[withtext]"
+
+    if request.watermark_png and request.watermark_opacity:
+        alpha = (
+            f",colorchannelmixer=aa={request.watermark_opacity / 100}"
+            if request.watermark_opacity < 100
+            else ""
+        )
+        logo_w = max(1, round(out_w * 0.18 * request.watermark_scale / 100))
+        logo_h = max(1, round(out_h * 0.12 * request.watermark_scale / 100))
+        parts.append(
+            f"[1:v]format=rgba,scale={logo_w}:{logo_h}:"
+            f"force_original_aspect_ratio=decrease,setsar=1{alpha}[logo]"
+        )
+        x, y = _layer_coordinates(
+            request.watermark_position,
+            "main_w",
+            "main_h",
+            "overlay_w",
+            "overlay_h",
+            0.04,
+            request.watermark_xy,
+        )
+        parts.append(f"{current}[logo]overlay={x}:{y}:eof_action=repeat[branded]")
+        current = "[branded]"
+    parts.append(f"{current}null[vout]")
 
     return ";".join(parts)
 
@@ -245,17 +379,43 @@ def export_clip(
     render_cwd: Path | None = None
 
     if request.burn_captions and request.words:
+        scaled_style = replace(
+            request.style,
+            size_ratio=request.style.size_ratio * request.caption_scale / 100,
+            primary=request.caption_color or request.style.primary,
+        )
         ass_path = captions_module.write_ass(
             workspace / "captions.ass",
             request.words,
-            request.style,
+            scaled_style,
             width=out_w,
             height=out_h,
+            position=request.caption_xy,
             time_offset_s=request.start_s,
+            clip_end_s=request.end_s,
         )
         render_cwd, subtitle_name, fonts_name = ffmpeg.relative_filter_workspace(
             ass_path, captions_module.FONT_DIR
         )
+
+    if request.overlay_text and request.overlay_opacity:
+        preset = _overlay_preset(request)
+        text = request.overlay_text.upper() if preset and preset.all_caps else request.overlay_text
+        if preset:
+            line_length = max(4, int(out_w * 0.90 / (_overlay_font_size(request) * 0.8)))
+            if preset.font_path.is_file():
+                shutil.copyfile(preset.font_path, workspace / "overlay-font.ttf")
+        else:
+            line_length = round(
+                (48 if request.ratio == "16:9" else 34) * 100 / request.overlay_scale
+            )
+        (workspace / "overlay.txt").write_text(
+            textwrap.fill(text, width=line_length), encoding="utf-8"
+        )
+        render_cwd = workspace
+    logo_path = workspace / "watermark.png"
+    if request.watermark_png and request.watermark_opacity:
+        logo_path.write_bytes(request.watermark_png)
 
     filtergraph = build_video_filtergraph(
         request, subtitle_name=subtitle_name, fonts_name=fonts_name
@@ -274,6 +434,11 @@ def export_clip(
         f"{request.duration_s:.4f}",
         "-i",
         str(request.source),
+        *(
+            ["-i", str(logo_path.resolve())]
+            if request.watermark_png and request.watermark_opacity
+            else []
+        ),
         "-filter_complex",
         filtergraph,
         "-map",
@@ -293,6 +458,7 @@ def export_clip(
         str(AUDIO_SAMPLE_RATE),
         "-movflags",
         "+faststart",
+        *(["-metadata", f"title={request.title}"] if request.title else []),
         str(request.destination),
     ]
 
@@ -315,6 +481,7 @@ def export_clip(
             request.destination.with_suffix(".srt"),
             request.words,
             time_offset_s=request.start_s,
+            clip_end_s=request.end_s,
         )
 
     log.info(

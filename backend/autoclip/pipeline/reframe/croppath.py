@@ -19,6 +19,7 @@ import logging
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -57,6 +58,14 @@ class CropKeyframe:
 
 
 @dataclass
+class Facecam:
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass
 class CropSegment:
     start_s: float
     end_s: float
@@ -72,6 +81,7 @@ class CropSegment:
     #: wider than any crop of the target ratio can hold — cropping there would
     #: cut someone out of frame, which the acceptance bar forbids.
     fit: bool = False
+    facecam: Facecam | None = None
 
     @property
     def duration_s(self) -> float:
@@ -96,6 +106,7 @@ class CropPath:
     source_width: int
     source_height: int
     segments: list[CropSegment] = field(default_factory=list)
+    facecam_checked: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -105,6 +116,7 @@ class CropPath:
         return {
             "source_width": self.source_width,
             "source_height": self.source_height,
+            "facecam_checked": self.facecam_checked,
             "segments": [{**asdict(s), "strategy": s.strategy.value} for s in self.segments],
         }
 
@@ -123,17 +135,28 @@ class CropPath:
                     strategy=Strategy(raw.get("strategy", "general")),
                     zoom=raw.get("zoom", 0.0),
                     fit=raw.get("fit", False),
+                    facecam=Facecam(**raw["facecam"]) if raw.get("facecam") else None,
                 )
             )
         return cls(
             source_width=data["source_width"],
             source_height=data["source_height"],
             segments=segments,
+            facecam_checked=data.get("facecam_checked", False),
         )
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict()), encoding="utf-8")
+        payload = json.dumps(self.to_dict())
+        with NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return path
 
     @classmethod

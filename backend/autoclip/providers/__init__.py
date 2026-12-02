@@ -89,5 +89,8 @@ def detection_config(settings: Settings | None = None) -> DetectionConfig:
         min_duration_s=settings.clips.min_duration_s,
         max_duration_s=settings.clips.max_duration_s,
         max_clips=settings.clips.max_clips,
+        max_review_candidates=settings.clips.max_review_candidates,
+        max_speech_gap_s=settings.clips.max_speech_gap_s,
         language=settings.whisper.language,
+        prompt_version=settings.clips.prompt_version,
     )

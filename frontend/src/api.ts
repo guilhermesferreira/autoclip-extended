@@ -60,14 +60,39 @@ export interface Clip {
   start_word: number
   end_word: number
   title: string
+  descriptive_title?: string
+  title_suggestions?: string[]
+  editorial_state?: 'legacy' | 'approved' | 'pending'
+  editorial_assessed?: boolean
   hook: string
   score: number
+  manual_score?: number | null
+  manually_created?: boolean
   reason: string
   status: ClipStatus
   user_trimmed: boolean
   caption_style: string
   ratio: string
   exports: ExportRecord[]
+}
+
+export interface TimelineClip {
+  id: string
+  title: string
+  start_s: number
+  end_s: number
+  status: ClipStatus
+  manual_score: number | null
+  manually_created: boolean
+  editorial_score: number | null
+  has_export: boolean
+}
+
+export interface ManualClipDraft {
+  start_s: number
+  end_s: number
+  title: string
+  manual_score: number | null
 }
 
 export interface Word {
@@ -92,6 +117,7 @@ export interface CropSegment {
   strategy: 'track' | 'wide' | 'general'
   zoom: number
   fit: boolean
+  facecam?: { x: number; y: number; width: number; height: number } | null
 }
 
 /** Mirrors autoclip.pipeline.reframe.croppath.CropPath. */
@@ -115,6 +141,8 @@ export interface CaptionStyle {
     sizeRatio: number
     marginRatio: number
     boxed: boolean
+    boxColour: string
+    boxOpacity: number
     animation: string
     maxWords: number
   }
@@ -133,7 +161,13 @@ export interface Settings {
   active_provider: string
   providers: Record<string, { model: string; base_url: string | null }>
   whisper: { model: string; compute_type: string; language: string; diarization: boolean }
-  clips: { min_duration_s: number; max_duration_s: number; max_clips: number }
+  clips: {
+    min_duration_s: number
+    max_duration_s: number
+    max_clips: number
+    max_review_candidates: number
+    max_speech_gap_s: number
+  }
   ingest: {
     ytdlp_format: string
     cookies_from_browser: string
@@ -172,6 +206,7 @@ export interface JobSettingsOverrides {
   min_duration_s?: number
   max_duration_s?: number
   max_clips?: number
+  max_review_candidates?: number
   caption_style?: string
   ratio?: string
 }
@@ -222,6 +257,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
+export type AppearancePosition = `${'top' | 'middle' | 'bottom'}-${'left' | 'center' | 'right'}` | 'custom'
+export type LayerPoint = [number, number]
+
+export interface ClipAppearance {
+  caption_scale: number
+  captions_enabled: boolean
+  overlay_text: string
+  overlay_position: AppearancePosition | 'default'
+  watermark_position: AppearancePosition
+  has_watermark: boolean
+  overlay_style: string
+  overlay_opacity: number
+  watermark_opacity: number
+  overlay_scale: number
+  watermark_scale: number
+  overlay_xy: LayerPoint | null
+  watermark_xy: LayerPoint | null
+  caption_xy: LayerPoint | null
+  caption_color: string | null
+  overlay_color: string | null
+}
+
+export type AppearanceSettings = Omit<ClipAppearance, 'has_watermark'>
+
 export const api = {
   health: () => request<{ status: string; version: string }>('/api/health'),
   system: () => request<SystemStatus>('/api/system'),
@@ -244,6 +303,10 @@ export const api = {
   listJobs: (limit = 25) => request<Job[]>(`/api/jobs?limit=${limit}`),
   getJob: (id: string) => request<Job>(`/api/jobs/${id}`),
 
+  reevaluate: (jobId: string) => request<{ attempted: number; assessed: number }>(
+    `/api/jobs/${jobId}/reevaluate?summary=true`, { method: 'POST' },
+  ),
+  sources: () => request<Source[]>('/api/sources'),
   createJob: (sourceId: string, settings: JobSettingsOverrides = {}) =>
     request<Job>('/api/jobs', {
       method: 'POST',
@@ -254,15 +317,36 @@ export const api = {
   retryJob: (id: string) => request<Job>(`/api/jobs/${id}/retry`, { method: 'POST' }),
 
   listClips: (jobId: string) => request<Clip[]>(`/api/jobs/${jobId}/clips`),
+  clipPage: (jobId: string, offset: number, view: 'all' | 'approved' | 'pending' | 'kept', sort: 'rank' | 'score') =>
+    request<{ items: Clip[]; total: number; matched: number; kept: number; pending: number }>(
+      `/api/jobs/${jobId}/clips/page?offset=${offset}&view=${view}&sort=${sort}`,
+    ),
   getClip: (clipId: string) => request<Clip>(`/api/clips/${clipId}`),
+  timeline: (jobId: string) => request<TimelineClip[]>(`/api/jobs/${jobId}/timeline`),
+  createManualClip: (jobId: string, draft: ManualClipDraft) =>
+    request<Clip>(`/api/jobs/${jobId}/manual-clips`, { method: 'POST', body: JSON.stringify(draft) }),
+  exportArchiveUrl: (jobId: string) => `/api/jobs/${jobId}/exports.zip`,
+  getAppearance: (clipId: string) => request<ClipAppearance>(`/api/clips/${clipId}/appearance`),
+  saveAppearance: (clipId: string, patch: AppearanceSettings) =>
+    request<ClipAppearance>(`/api/clips/${clipId}/appearance`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  uploadWatermark: (clipId: string, file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<ClipAppearance>(`/api/clips/${clipId}/watermark`, { method: 'PUT', body: form })
+  },
+  removeWatermark: (clipId: string) =>
+    request<ClipAppearance>(`/api/clips/${clipId}/watermark`, { method: 'DELETE' }),
 
   getCropPath: (clipId: string) => request<CropPath>(`/api/clips/${clipId}/crop-path`),
   getClipWords: (clipId: string) => request<Word[]>(`/api/clips/${clipId}/words`),
 
   patchClip: (
     clipId: string,
-    patch: { start_s?: number; end_s?: number; title?: string; status?: ClipStatus },
+    patch: Partial<ManualClipDraft> & { status?: ClipStatus },
   ) => request<Clip>(`/api/clips/${clipId}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+
+  fillTitleSuggestions: (clipId: string, context = '', regenerate = true) =>
+    request<Clip>(`/api/clips/${clipId}/title-suggestions?regenerate=${regenerate}`, { method: 'POST', body: JSON.stringify({ context }) }),
 
   patchCaptions: (
     clipId: string,
@@ -273,10 +357,10 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  exportClip: (clipId: string, ratio: string, style: string, writeSrt = false) =>
+  exportClip: (clipId: string, ratio: string, style: string, writeSrt = false, framing: 'auto' | 'full' = 'auto') =>
     request<ExportRecord>(`/api/clips/${clipId}/export`, {
       method: 'POST',
-      body: JSON.stringify({ ratio, style, write_srt: writeSrt }),
+      body: JSON.stringify({ ratio, style, write_srt: writeSrt, framing }),
     }),
 
   captionStyles: () => request<CaptionStyle[]>('/api/caption-styles'),
@@ -295,7 +379,11 @@ export const api = {
   deleteSecret: (key: string) =>
     request<void>(`/api/settings/secrets/${key}`, { method: 'DELETE' }),
 
-  mediaUrl: (jobId: string) => `/api/jobs/${jobId}/media`,
+  mediaUrl: (jobId: string, window?: { start: number; end: number }) => {
+    const url = `/api/jobs/${jobId}/media?compatible=1`
+    return window ? `${url}&preview_start=${window.start}&preview_end=${window.end}` : url
+  },
+  originalMediaUrl: (jobId: string) => `/api/jobs/${jobId}/media`,
 }
 
 /** Format seconds as m:ss, or h:mm:ss past an hour. */
@@ -314,8 +402,9 @@ export function formatTimecode(seconds: number): string {
   const cs = Math.floor((total % 1) * 100)
   const s = Math.floor(total) % 60
   const m = Math.floor(total / 60)
+  const h = Math.floor(m / 60)
   const pad = (n: number) => String(n).padStart(2, '0')
-  return `${pad(m)}:${pad(s)}.${pad(cs)}`
+  return `${h ? `${h}:` : ''}${pad(m % 60)}:${pad(s)}.${pad(cs)}`
 }
 
 export function formatBytes(bytes: number): string {

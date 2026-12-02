@@ -199,9 +199,19 @@ export function Settings() {
             onCommit={(value) => patch({ clips: { ...settings.clips, max_duration_s: value } })}
           />
           <NumberField
-            label="Max clips"
+            label="Máximo de destaques recomendados"
             value={settings.clips.max_clips}
             onCommit={(value) => patch({ clips: { ...settings.clips, max_clips: value } })}
+          />
+          <NumberField
+            label="Máximo de candidatos para revisão"
+            value={settings.clips.max_review_candidates}
+            onCommit={(value) => patch({ clips: { ...settings.clips, max_review_candidates: value } })}
+          />
+          <NumberField
+            label="Pausa máxima entre falas (s)"
+            value={settings.clips.max_speech_gap_s}
+            onCommit={(value) => patch({ clips: { ...settings.clips, max_speech_gap_s: value } })}
           />
         </div>
       </Section>

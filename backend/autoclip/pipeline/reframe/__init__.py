@@ -31,6 +31,7 @@ from .croppath import (
     centre_crop,
     target_crop_size,
 )
+from .facecam import corner_facecam
 from .faces import FaceDetectionUnavailable, FaceObservation, sample_faces
 from .scenes import Shot, detect_shots
 from .smoothing import SmoothingConfig, smooth_series
@@ -105,6 +106,25 @@ def build_crop_path(
         return centre_crop(
             source_w, source_h, duration, aspect_w=config.aspect_w, aspect_h=config.aspect_h
         )
+
+    if config.aspect_w < config.aspect_h and source_w >= 1.55 * source_h and duration >= 5:
+        try:
+            corners = sample_faces(
+                video, start_s=start_s, end_s=end_s, sample_fps=1.0, corners=True
+            )
+            facecam = corner_facecam(corners, source_w, source_h, duration)
+        except FaceDetectionUnavailable:
+            facecam = None
+        if facecam:
+            framed = centre_crop(
+                source_w, source_h, duration, aspect_w=config.aspect_w, aspect_h=config.aspect_h
+            )
+            framed.segments[0].facecam = facecam
+            framed.facecam_checked = True
+            log.info(
+                "Stable corner webcam detected in %s at %.2fs: %s", video.name, start_s, facecam
+            )
+            return framed
 
     try:
         observations = sample_faces(

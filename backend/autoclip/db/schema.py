@@ -106,7 +106,134 @@ def _migration_v1(conn: sqlite3.Connection) -> None:
 
 #: Ordered migrations. Index + 1 is the resulting ``user_version``.
 #: Append only — never edit a migration that has shipped.
-MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [_migration_v1]
+def _migration_v2(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE clips ADD COLUMN descriptive_title TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE clips ADD COLUMN title_suggestions_json TEXT NOT NULL DEFAULT '[]'")
+    conn.execute("UPDATE clips SET descriptive_title = title")
+
+
+def _migration_v3(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "ALTER TABLE clips ADD COLUMN editorial_state TEXT NOT NULL DEFAULT 'legacy' "
+        "CHECK (editorial_state IN ('legacy', 'approved', 'pending'))"
+    )
+
+
+def _migration_v4(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE clips ADD COLUMN editorial_assessed INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        "UPDATE clips SET editorial_assessed = 1 WHERE score > 0 OR editorial_state = 'approved'"
+    )
+
+
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS clip_appearance (
+            clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+            caption_scale INTEGER NOT NULL DEFAULT 100 CHECK (caption_scale BETWEEN 60 AND 160),
+            overlay_text TEXT NOT NULL DEFAULT '',
+            watermark_png BLOB
+        )
+    """)
+
+
+def _migration_v6(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clip_appearance)")}
+    if "overlay_position" in columns:
+        return
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    conn.execute("""
+        CREATE TABLE clip_appearance_next (
+            clip_id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE,
+            caption_scale INTEGER NOT NULL DEFAULT 100 CHECK (caption_scale BETWEEN 10 AND 160),
+            overlay_text TEXT NOT NULL DEFAULT '',
+            watermark_png BLOB,
+            captions_enabled INTEGER NOT NULL DEFAULT 1 CHECK (captions_enabled IN (0, 1)),
+            overlay_position TEXT NOT NULL DEFAULT 'default',
+            watermark_position TEXT NOT NULL DEFAULT 'bottom-right'
+        )
+    """)
+    conn.execute("""
+        INSERT INTO clip_appearance_next (clip_id, caption_scale, overlay_text, watermark_png)
+        SELECT clip_id, caption_scale, overlay_text, watermark_png FROM clip_appearance
+    """)
+    conn.execute("DROP TABLE clip_appearance")
+    conn.execute("ALTER TABLE clip_appearance_next RENAME TO clip_appearance")
+
+
+def _migration_v7(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clip_appearance)")}
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    if "overlay_style" not in columns:
+        conn.execute(
+            "ALTER TABLE clip_appearance ADD COLUMN overlay_style TEXT NOT NULL DEFAULT 'default'"
+        )
+    for column in ("overlay_opacity", "watermark_opacity"):
+        if column not in columns:
+            conn.execute(
+                f"ALTER TABLE clip_appearance ADD COLUMN {column} INTEGER NOT NULL DEFAULT 100 "
+                f"CHECK ({column} BETWEEN 0 AND 100)"
+            )
+
+
+def _migration_v8(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clip_appearance)")}
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    for column in ("overlay_scale", "watermark_scale"):
+        if column not in columns:
+            conn.execute(
+                f"ALTER TABLE clip_appearance ADD COLUMN {column} INTEGER NOT NULL DEFAULT 100 "
+                f"CHECK ({column} BETWEEN 10 AND 200)"
+            )
+
+
+def _migration_v9(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clip_appearance)")}
+    for column in ("overlay_xy", "watermark_xy"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE clip_appearance ADD COLUMN {column} TEXT")
+
+
+def _migration_v10(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clip_appearance)")}
+    for column in ("caption_xy", "caption_color", "overlay_color"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE clip_appearance ADD COLUMN {column} TEXT")
+
+
+def _migration_v11(conn: sqlite3.Connection) -> None:
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(clips)")}
+    if "manual_score" not in columns:
+        conn.execute(
+            "ALTER TABLE clips ADD COLUMN manual_score INTEGER CHECK (manual_score BETWEEN "
+            "0 AND 100)"
+        )
+    if "manually_created" not in columns:
+        conn.execute("ALTER TABLE clips ADD COLUMN manually_created INTEGER NOT NULL DEFAULT 0")
+
+
+MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
+    _migration_v1,
+    _migration_v2,
+    _migration_v3,
+    _migration_v4,
+    _migration_v5,
+    _migration_v6,
+    _migration_v7,
+    _migration_v8,
+    _migration_v9,
+    _migration_v10,
+    _migration_v11,
+]
 
 SCHEMA_VERSION = len(MIGRATIONS)
 

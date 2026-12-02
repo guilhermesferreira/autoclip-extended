@@ -1,14 +1,21 @@
-# AutoClip
+# AutoClip Extended
 
 **Open-source, local-first AI video clipper.** Long video in → ranked, caption-burned, speaker-tracked 9:16 clips out.
 
-[![CI](https://github.com/artbyjazi/autoclip/actions/workflows/ci.yml/badge.svg)](https://github.com/artbyjazi/autoclip/actions/workflows/ci.yml)
+[![CI](https://github.com/guilhermesferreira/autoclip-extended/actions/workflows/ci.yml/badge.svg)](https://github.com/guilhermesferreira/autoclip-extended/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/)
 
-Paste a YouTube link or drop a file. AutoClip transcribes it, uses an LLM to find the moments worth clipping, reframes them to vertical while tracking whoever is speaking, burns in animated captions, and exports platform-ready MP4s.
+Extended is a fork of [AutoClip by Jad Ghazi](https://github.com/artbyjazi/autoclip). Paste a YouTube link or drop a file, then review the suggestions or cut the video yourself.
 
-No accounts. No uploads to anyone's servers. No watermarks. No subscription.
+## What's new in Extended
+
+- **Edit on the original timeline.** Play the full video, drag the in and out points, and save manual clips with titles and ratings. Hide automatic clips while editing, export selected clips, or download the finished exports as a ZIP.
+- **Design clips in the preview.** Drag captions, overlay text, and an optional image watermark. Set caption and text colors, turn captions off, and adjust the size and opacity of text and watermarks separately. Each clip saves its own layout for export.
+- **Review more of a long recording.** Set separate limits for recommendations and review candidates. The optional `highlight_v2` workflow uses transcript timing and activity signals, saves editorial progress, and keeps unresolved candidates available for review without assigning a score.
+- **Choose a title or write your own.** Request up to three suggestions grounded in the clip. Save a suggestion or edit it before exporting.
+- **Preview on demand.** Load only the selected interval and generate thumbnails as needed. Vertical exports can preserve a detected facecam or keep the full source frame.
+- **Reuse downloaded videos.** Pasting another link for the same YouTube video can reuse the saved source and skip another download.
 
 ---
 
@@ -21,7 +28,7 @@ Two ways to run it:
 - **Fully local** — Whisper + Ollama. Nothing leaves your machine, no API costs.
 - **Bring your own key** — Anthropic, OpenAI, Gemini, or any OpenAI-compatible endpoint (OpenRouter, Groq, DeepSeek, LM Studio) for better clip selection.
 
-Only transcript *text* is ever sent to a provider — never video or audio. With Ollama, nothing is sent at all.
+The local app keeps source files and exports on your machine. If you configure an external provider, it receives relevant transcript text and, for visual review with a compatible provider, selected video frames. A local provider keeps that processing on your own machine.
 
 ## Status
 
@@ -67,11 +74,11 @@ sudo apt install ffmpeg
 ## Quickstart
 
 ```bash
-git clone https://github.com/artbyjazi/autoclip.git
+git clone https://github.com/guilhermesferreira/autoclip-extended.git
 ```
 
 ```bash
-cd autoclip && uv venv --python 3.11 && uv pip install -e ".[dev]"
+cd autoclip-extended && uv venv --python 3.11 && uv pip install -e ".[dev]"
 ```
 
 ```bash
@@ -104,7 +111,7 @@ For a fully local setup, install [Ollama](https://ollama.com) and pull a model i
 ollama pull llama3.1:8b
 ```
 
-Clip quality tracks model quality closely. A 7B model returns valid JSON full of mediocre picks; a frontier model is noticeably better at spotting a real hook. That's the honest trade for running offline.
+Clip quality depends on the model and the footage. To try the editorial review workflow, set `clips.prompt_version` to `highlight_v2` in your local AutoClip configuration.
 
 ### Optional extras
 
@@ -134,7 +141,7 @@ docker compose -f docker/compose.yaml --profile gpu up --build
 
 ## Using it
 
-Everything the UI does is also on the CLI:
+The CLI covers the main ingest and export workflow. Use the web UI to edit the timeline and adjust the appearance of individual clips.
 
 | command | does |
 |---|---|
@@ -208,7 +215,6 @@ Deliberate, not oversights:
 
 - **No direct posting** to TikTok/Instagram/YouTube. Their APIs are approval-gated; AutoClip exports files.
 - **No cloud version, no accounts, no telemetry.**
-- **No timeline editor** beyond trim handles and caption edits.
 - **No DRM circumvention**, ever.
 
 ## Contributing

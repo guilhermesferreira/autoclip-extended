@@ -23,6 +23,34 @@ SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]]*$")
 #: Mid-sentence breaks — usable as fallback boundaries when no sentence end is
 #: near enough.
 CLAUSE_END = re.compile(r"[,;:—–]+[\"'”’)\]]*$")
+OPEN_WORDS = frozenset(
+    [
+        "a",
+        "o",
+        "as",
+        "os",
+        "de",
+        "do",
+        "da",
+        "dos",
+        "das",
+        "e",
+        "que",
+        "para",
+        "pra",
+        "por",
+        "com",
+        "um",
+        "uma",
+        "se",
+        "porque",
+        "pro",
+    ]
+)
+
+
+def unfinished(text: str) -> bool:
+    return text.casefold().strip(" ,;:—–") in OPEN_WORDS
 
 
 @dataclass

@@ -8,9 +8,9 @@ export URLs) that don't belong in storage.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from ..db import models
 
@@ -65,7 +65,9 @@ class JobSettingsIn(BaseModel):
     diarization: bool | None = None
     min_duration_s: float | None = Field(default=None, gt=0)
     max_duration_s: float | None = Field(default=None, gt=0)
-    max_clips: int | None = Field(default=None, ge=1, le=50)
+    max_clips: int | None = Field(default=None, strict=True, ge=1)
+    max_review_candidates: int | None = Field(default=None, strict=True, ge=1)
+    max_speech_gap_s: float | None = Field(default=None, ge=0, le=60)
     caption_style: str | None = None
     ratio: Literal["9:16", "1:1", "16:9"] | None = None
 
@@ -146,8 +148,14 @@ class ClipOut(BaseModel):
     start_word: int
     end_word: int
     title: str
+    descriptive_title: str = ""
+    title_suggestions: list[str] = Field(default_factory=list)
+    editorial_state: Literal["legacy", "approved", "pending"] = "legacy"
+    editorial_assessed: bool = False
     hook: str
     score: int
+    manual_score: int | None = None
+    manually_created: bool = False
     reason: str
     status: str
     user_trimmed: bool
@@ -173,8 +181,14 @@ class ClipOut(BaseModel):
             start_word=clip.start_word,
             end_word=clip.end_word,
             title=clip.title,
+            descriptive_title=clip.descriptive_title or clip.title,
+            title_suggestions=clip.title_suggestions,
+            editorial_state=clip.editorial_state,
+            editorial_assessed=clip.editorial_assessed or clip.score > 0,
             hook=clip.hook,
             score=clip.score,
+            manual_score=clip.manual_score,
+            manually_created=clip.manually_created,
             reason=clip.reason,
             status=clip.status,
             user_trimmed=clip.user_trimmed,
@@ -184,11 +198,35 @@ class ClipOut(BaseModel):
         )
 
 
+ManualScore = Annotated[int, Field(ge=0, le=100, strict=True)]
+ClipTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
 class ClipPatchIn(BaseModel):
-    start_s: float | None = Field(default=None, ge=0)
-    end_s: float | None = Field(default=None, gt=0)
-    title: str | None = None
+    start_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    end_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    title: ClipTitle | None = None
     status: Literal["candidate", "kept", "discarded", "exported"] | None = None
+    manual_score: ManualScore | None = None
+
+
+class ManualClipIn(BaseModel):
+    start_s: float = Field(ge=0, allow_inf_nan=False)
+    end_s: float = Field(gt=0, allow_inf_nan=False)
+    title: ClipTitle
+    manual_score: ManualScore | None = None
+
+
+class TimelineClipOut(BaseModel):
+    id: str
+    title: str
+    start_s: float
+    end_s: float
+    status: str
+    manual_score: int | None
+    manually_created: bool
+    editorial_score: int | None
+    has_export: bool
 
 
 class CaptionPatchIn(BaseModel):
@@ -199,10 +237,71 @@ class CaptionPatchIn(BaseModel):
     ratio: Literal["9:16", "1:1", "16:9"] | None = None
 
 
+class TitleContextIn(BaseModel):
+    context: str = Field(default="", max_length=500)
+
+
+AppearancePosition = Literal[
+    "top-left",
+    "top-center",
+    "top-right",
+    "middle-left",
+    "middle-center",
+    "middle-right",
+    "bottom-left",
+    "bottom-center",
+    "bottom-right",
+    "custom",
+]
+LayerCoordinate = Annotated[int, Field(ge=0, le=10_000, strict=True)]
+LayerPoint = tuple[LayerCoordinate, LayerCoordinate]
+LayerColor = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^#[0-9a-fA-F]{6}$", min_length=7, max_length=7)
+]
+
+
+class ClipAppearance(BaseModel):
+    caption_scale: int
+    captions_enabled: bool
+    overlay_text: str
+    overlay_position: AppearancePosition | Literal["default"]
+    watermark_position: AppearancePosition
+    has_watermark: bool
+    overlay_style: str
+    overlay_opacity: int
+    watermark_opacity: int
+    overlay_scale: int
+    watermark_scale: int
+    overlay_xy: LayerPoint | None = None
+    watermark_xy: LayerPoint | None = None
+    caption_xy: LayerPoint | None = None
+    caption_color: LayerColor | None = None
+    overlay_color: LayerColor | None = None
+
+
+class AppearancePatchIn(BaseModel):
+    caption_scale: int | None = Field(default=None, ge=10, le=160, strict=True)
+    captions_enabled: bool | None = Field(default=None, strict=True)
+    overlay_text: str | None = Field(default=None, max_length=120)
+    overlay_position: AppearancePosition | Literal["default"] | None = None
+    watermark_position: AppearancePosition | None = None
+    overlay_style: str | None = Field(default=None, max_length=40)
+    overlay_opacity: int | None = Field(default=None, ge=0, le=100, strict=True)
+    watermark_opacity: int | None = Field(default=None, ge=0, le=100, strict=True)
+    overlay_scale: int | None = Field(default=None, ge=10, le=200, strict=True)
+    watermark_scale: int | None = Field(default=None, ge=10, le=200, strict=True)
+    overlay_xy: LayerPoint | None = None
+    watermark_xy: LayerPoint | None = None
+    caption_xy: LayerPoint | None = None
+    caption_color: LayerColor | None = None
+    overlay_color: LayerColor | None = None
+
+
 class ExportRequestIn(BaseModel):
     ratio: Literal["9:16", "1:1", "16:9"] = "9:16"
     style: str = "bold_pop"
     write_srt: bool = False
+    framing: Literal["auto", "full"] = "auto"
 
 
 class CaptionStyleOut(BaseModel):

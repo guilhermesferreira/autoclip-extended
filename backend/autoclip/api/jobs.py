@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from sse_starlette.sse import EventSourceResponse
 
 from ..config import load as load_settings
@@ -38,6 +39,10 @@ def _apply_overrides(settings, overrides: JobSettingsIn):
         merged.clips.max_duration_s = overrides.max_duration_s
     if overrides.max_clips is not None:
         merged.clips.max_clips = overrides.max_clips
+    if overrides.max_review_candidates is not None:
+        merged.clips.max_review_candidates = overrides.max_review_candidates
+    if overrides.max_speech_gap_s is not None:
+        merged.clips.max_speech_gap_s = overrides.max_speech_gap_s
     if overrides.caption_style:
         merged.export.caption_style = overrides.caption_style
     if overrides.ratio:
@@ -159,3 +164,19 @@ async def job_clips(job_id: str):
     from .clips import list_clips_for_job
 
     return await list_clips_for_job(job_id)
+
+
+@router.get("/{job_id}/clips/page")
+async def job_clips_page(
+    job_id: str,
+    limit: int = Query(30, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
+    view: Literal["all", "approved", "pending", "kept"] = "all",
+    sort: Literal["rank", "score"] = "rank",
+):
+    from .clips import _clip_out
+
+    if await asyncio.to_thread(store.get_job, job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    clips, stats = await asyncio.to_thread(store.page_clips, job_id, limit, offset, view, sort)
+    return {**stats, "items": await asyncio.to_thread(lambda: [_clip_out(clip) for clip in clips])}

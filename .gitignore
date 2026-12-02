@@ -20,6 +20,7 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 *.local
+*.tsbuildinfo
 
 # Built frontend, emitted into the Python package by `npm run build`.
 # Regenerated from source; a release build produces it during packaging.
@@ -28,7 +29,13 @@ backend/autoclip/static/
 # AutoClip runtime artifacts
 .autoclip/
 *.db
+*.db-*
+*.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
+*.bak
+*.bak-*
 
 # Test media (large binaries stay out of git; see tests/fixtures/README.md)
 tests/fixtures/media/
@@ -47,4 +54,6 @@ desktop.ini
 # Secrets — never commit
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+cookies.txt

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type HTMLAttributes } from 'react'
 
-import { formatTimecode, type CaptionStyle, type CropPath, type Word } from '../api'
+import { formatTimecode, type AppearancePosition, type CaptionStyle, type CropPath, type LayerPoint, type Word } from '../api'
 
 const VOLUME_KEY = 'autoclip.volume'
 
@@ -19,6 +19,48 @@ function readStoredVolume(): number {
   return Number.isFinite(stored) && stored > 0 && stored <= 1 ? stored : 1
 }
 
+function layerPosition(position: AppearancePosition, margin: string, point?: LayerPoint | null): CSSProperties {
+  if (position === 'custom') {
+    // Match the renderer: 100% aligns the far edge of the layer with the frame.
+    const [x, y] = (point ?? [5000, 5000]).map(axis => axis / 100)
+    return { left: `${x}%`, top: `${y}%`, transform: `translate(${-x}%, ${-y}%)` }
+  }
+  const [vertical, horizontal] = position.split('-')
+  const x = horizontal === 'center'
+  const y = vertical === 'middle'
+  return {
+    left: x ? '50%' : horizontal === 'left' ? margin : undefined,
+    right: horizontal === 'right' ? margin : undefined,
+    top: y ? '50%' : vertical === 'top' ? margin : undefined,
+    bottom: vertical === 'bottom' ? margin : undefined,
+    transform: x || y ? `translate(${x ? '-50%' : '0'}, ${y ? '-50%' : '0'})` : undefined,
+  }
+}
+
+function layerCoordinate(offset: number, available: number) {
+  return Math.min(10000, Math.max(0, Math.round(10000 * offset / Math.max(1, available))))
+}
+
+function movedLayer(left: number, top: number, width: number, height: number, stage: DOMRect,
+                    caption: boolean): LayerPoint {
+  if (caption) {
+    // ASS anchors captions at the bottom center, regardless of the phrase length.
+    const x = Math.max(0, Math.min(left, stage.width - width)) + width / 2
+    const y = Math.max(0, Math.min(top, stage.height - height)) + height
+    return [layerCoordinate(x, stage.width), layerCoordinate(y, stage.height)]
+  }
+  return [layerCoordinate(left, stage.width - width), layerCoordinate(top, stage.height - height)]
+}
+
+const DRAGGABLE_LAYER = 'cursor-move touch-none select-none focus-visible:outline focus-visible:outline-sodium-500'
+
+const ARROW_MOVES: Partial<Record<string, LayerPoint>> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+}
+
 /**
  * 9:16 preview of one clip, with a CSS approximation of the burned captions.
  *
@@ -29,29 +71,129 @@ function readStoredVolume(): number {
  */
 export function ClipPlayer({
   src,
+  compatibleSrc,
+  selectionKey,
   startS,
   endS,
   words,
   style,
   ratio,
   cropPath,
+  fullFrame = false,
+  mediaOffset = 0,
+  captionScale = 100,
+  captionsEnabled = true,
+  captionPoint,
+  captionColor,
+  onMoveCaptions,
+  overlayText = '',
+  overlayPosition = 'default',
+  overlayPoint,
+  onMoveOverlay,
+  overlayStyle,
+  overlayColor,
+  overlayOpacity = 100,
+  overlayScale = 100,
+  watermarkUrl,
+  watermarkPosition = 'bottom-right',
+  watermarkPoint,
+  onMoveWatermark,
+  watermarkOpacity = 100,
+  watermarkScale = 100,
 }: {
   src: string
+  compatibleSrc?: string
+  selectionKey?: string
   startS: number
   endS: number
   words: Word[]
   style: CaptionStyle | undefined
   ratio: string
   cropPath?: CropPath | null
+  fullFrame?: boolean
+  mediaOffset?: number
+  captionScale?: number
+  captionsEnabled?: boolean
+  captionPoint?: LayerPoint | null
+  captionColor?: string | null
+  onMoveCaptions?: (point: LayerPoint) => void
+  overlayText?: string
+  overlayPosition?: AppearancePosition | 'default'
+  overlayPoint?: LayerPoint | null
+  onMoveOverlay?: (point: LayerPoint) => void
+  overlayStyle?: CaptionStyle
+  overlayColor?: string | null
+  overlayOpacity?: number
+  overlayScale?: number
+  watermarkUrl?: string
+  watermarkPosition?: AppearancePosition
+  watermarkPoint?: LayerPoint | null
+  onMoveWatermark?: (point: LayerPoint) => void
+  watermarkOpacity?: number
+  watermarkScale?: number
 }) {
   const video = useRef<HTMLVideoElement>(null)
+  const inset = useRef<HTMLCanvasElement>(null)
+  const frame = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ pointer: number; offsetX: number; offsetY: number; width: number; height: number } | null>(null)
   const [playing, setPlaying] = useState(false)
+  const [mediaState, setMediaState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [failedSource, setFailedSource] = useState<string>()
+  const useCompatible = failedSource === src && !!compatibleSrc
+  const videoSrc = useCompatible ? compatibleSrc : src
+  const offset = useCompatible || !compatibleSrc ? mediaOffset : 0
   const [time, setTime] = useState(startS)
   const [volume, setVolume] = useState(readStoredVolume)
   const [muted, setMuted] = useState(false)
   const [nativeControls, setNativeControls] = useState(false)
   const [audioCheck, setAudioCheck] = useState<AudioCheck | null>(null)
   const [checking, setChecking] = useState(false)
+  const [watermarkImage, setWatermarkImage] = useState<{ url: string; aspect: number } | null>(null)
+
+  const layerControls = (label: string, move?: (point: LayerPoint) => void, caption = false): HTMLAttributes<HTMLElement> => {
+    if (!move) return {}
+    return {
+      role: 'group',
+      'aria-label': label,
+      tabIndex: 0,
+      onPointerDown: event => {
+        if (event.button !== 0 || drag.current) return
+        const box = event.currentTarget.getBoundingClientRect()
+        drag.current = {
+          pointer: event.pointerId, offsetX: event.clientX - box.left, offsetY: event.clientY - box.top,
+          width: box.width, height: box.height,
+        }
+        if (caption) video.current?.pause()
+        event.currentTarget.focus({ preventScroll: true })
+        event.currentTarget.setPointerCapture(event.pointerId)
+        event.preventDefault()
+      },
+      onPointerMove: event => {
+        const active = drag.current
+        if (active?.pointer !== event.pointerId || !frame.current) return
+        const stage = frame.current.getBoundingClientRect()
+        move(movedLayer(event.clientX - stage.left - active.offsetX, event.clientY - stage.top - active.offsetY,
+                       active.width, active.height, stage, caption))
+      },
+      onLostPointerCapture: event => {
+        if (drag.current?.pointer === event.pointerId) drag.current = null
+      },
+      onClick: event => event.stopPropagation(),
+      onKeyDown: event => {
+        event.stopPropagation()
+        const direction = ARROW_MOVES[event.key]
+        if (!direction || !frame.current) return
+        event.preventDefault()
+        const stage = frame.current.getBoundingClientRect()
+        const box = event.currentTarget.getBoundingClientRect()
+        const step = event.shiftKey ? .05 : .01
+        const roomX = stage.width - box.width
+        const roomY = stage.height - box.height
+        move(movedLayer(box.left - stage.left + direction[0] * step * roomX,
+                       box.top - stage.top + direction[1] * step * roomY, box.width, box.height, stage, caption))
+      },
+    }
+  }
 
   const runAudioCheck = async () => {
     const element = video.current
@@ -83,45 +225,101 @@ export function ClipPlayer({
   useEffect(() => {
     const element = video.current
     if (!element) return
-    element.currentTime = startS
+    element.currentTime = Math.max(0, startS - offset)
+    drag.current = null
+    setAudioCheck(null)
     setTime(startS)
     setPlaying(false)
     element.pause()
-  }, [src, startS])
+  }, [videoSrc, startS, offset, selectionKey])
+
+  useEffect(() => {
+    const element = video.current
+    setMediaState(element && element.readyState >= 2 ? 'ready' : 'loading')
+  }, [videoSrc])
 
   const onTimeUpdate = useCallback(() => {
     const element = video.current
     if (!element) return
-    if (element.currentTime >= endS) {
+    const sourceTime = element.currentTime + offset
+    if (sourceTime >= endS) {
       element.pause()
-      element.currentTime = startS
+      element.currentTime = startS - offset
       setPlaying(false)
       setTime(startS)
       return
     }
-    setTime(element.currentTime)
-  }, [endS, startS])
+    setTime(sourceTime)
+  }, [endS, startS, offset])
 
   const toggle = () => {
     const element = video.current
     if (!element) return
     if (element.paused) {
-      if (element.currentTime < startS || element.currentTime >= endS) {
-        element.currentTime = startS
+      const sourceTime = element.currentTime + offset
+      if (sourceTime < startS || sourceTime >= endS) {
+        element.currentTime = startS - offset
       }
-      void element.play()
-      setPlaying(true)
+      void element.play().catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === 'NotSupportedError') handleMediaError()
+      })
     } else {
       element.pause()
       setPlaying(false)
     }
   }
 
+  const handleMediaError = () => {
+    if (compatibleSrc && !useCompatible) {
+      setFailedSource(src)
+      setMediaState('loading')
+    } else {
+      setMediaState('error')
+    }
+    setPlaying(false)
+  }
+
   const elapsed = Math.max(0, time - startS)
   const duration = Math.max(0.01, endS - startS)
 
-  const cropStyle = cropWindowStyle(cropPath, elapsed)
+  const cropStyle = fullFrame ? null : cropWindowStyle(cropPath, elapsed)
+  const currentSegment = cropPath?.segments.find(segment => elapsed >= segment.start_s && elapsed < segment.end_s)
+  const camera = fullFrame ? null : currentSegment?.facecam
+  useEffect(() => {
+    const media = video.current
+    const canvas = inset.current
+    if (!media || !canvas || !camera || !cropPath) return
+    const context = canvas.getContext('2d')
+    if (!context) return
+    let animation: number
+    const paint = () => {
+      if (media.readyState >= 2) {
+        const sx = media.videoWidth / cropPath.source_width
+        const sy = media.videoHeight / cropPath.source_height
+        context.drawImage(media, camera.x * sx, camera.y * sy, camera.width * sx, camera.height * sy,
+                          0, 0, canvas.width, canvas.height)
+      }
+      if (!media.paused) animation = requestAnimationFrame(paint)
+    }
+    const update = () => {
+      cancelAnimationFrame(animation)
+      paint()
+    }
+    media.addEventListener('play', update)
+    media.addEventListener('seeked', update)
+    media.addEventListener('loadeddata', update)
+    paint()
+    return () => {
+      cancelAnimationFrame(animation)
+      media.removeEventListener('play', update)
+      media.removeEventListener('seeked', update)
+      media.removeEventListener('loadeddata', update)
+    }
+  }, [camera, cropPath, videoSrc])
   const [aspectW, aspectH] = ASPECTS[ratio] ?? ASPECTS['9:16']
+  const logoAspect = watermarkImage?.url === watermarkUrl ? watermarkImage?.aspect : undefined
+  const predictedLogoWidth = logoAspect ? Math.min(18, 12 * logoAspect * aspectH / aspectW) : 18
+  const maxLogoHeight = 12 * watermarkScale / 100
   // Height alone can't bound the box: with width:100% and an aspect-ratio, a
   // max-height clamp shortens the element without narrowing it, so the rendered
   // shape stops matching the ratio — a 9:16 preview ends up looking square.
@@ -131,33 +329,70 @@ export function ClipPlayer({
   return (
     <div className="mx-auto flex w-full flex-col items-stretch" style={{ maxWidth }}>
       <div
+        ref={frame}
         className="relative w-full overflow-hidden bg-ink-850"
-        style={{ aspectRatio: `${aspectW} / ${aspectH}` }}
-        onClick={toggle}
-        role="button"
-        tabIndex={0}
-        aria-label={playing ? 'Pause' : 'Play'}
-        onKeyDown={(e) => {
-          if (e.key === ' ' || e.key === 'Enter') {
-            e.preventDefault()
-            toggle()
-          }
+        style={{ aspectRatio: `${aspectW} / ${aspectH}`, containerType: 'size' }}
+        onClick={event => {
+          if (!nativeControls || event.target !== video.current) toggle()
         }}
       >
         <video
           ref={video}
-          src={src}
-          className={cropStyle ? 'absolute max-w-none' : 'size-full object-cover'}
+          src={videoSrc}
+          className={cropStyle ? 'absolute max-w-none' : fullFrame ? 'size-full object-contain' : 'size-full object-cover'}
           style={cropStyle ?? undefined}
           onTimeUpdate={onTimeUpdate}
+          onLoadedData={() => setMediaState('ready')}
+          onError={handleMediaError}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
           preload="auto"
           playsInline
           controls={nativeControls}
         />
+        {camera && (
+          <canvas ref={inset} width={320} height={240} aria-label="Facecam detectada"
+            className="pointer-events-none absolute right-[4%] top-[4%] w-[36%]" />
+        )}
 
-        <CaptionOverlay words={words} time={time} style={style} />
+        {captionsEnabled && time >= startS && time < endS && (
+          <CaptionOverlay words={words} time={time} style={style} scale={captionScale}
+            point={captionPoint} color={captionColor} showSample={!playing && !!onMoveCaptions}
+            controls={layerControls('Posicionar legendas', onMoveCaptions, true)} />
+        )}
+        {overlayText.trim() && overlayOpacity > 0 && (
+          <div {...layerControls('Posicionar texto sobreposto', onMoveOverlay)}
+            className={`absolute w-max max-w-[90%] break-words text-center leading-[1.15] ${onMoveOverlay
+              ? DRAGGABLE_LAYER
+              : 'pointer-events-none'}`}
+            style={{ ...(overlayPosition === 'default'
+              ? { left: '50%', top: ratio === '16:9' ? '46%' : '38%', transform: 'translateX(-50%)' }
+              : layerPosition(overlayPosition, '5%', overlayPoint)), ...overlayTextStyle(overlayScale, overlayStyle, overlayColor),
+              opacity: overlayOpacity / 100 }}>
+            {overlayText}
+          </div>
+        )}
+        {watermarkUrl && watermarkOpacity > 0 && (
+          <img alt="" src={watermarkUrl} draggable={false}
+            {...layerControls('Posicionar marca d’água', onMoveWatermark)}
+            className={`absolute object-contain ${onMoveWatermark
+              ? DRAGGABLE_LAYER
+              : 'pointer-events-none'}`}
+            onLoad={event => {
+              const { naturalWidth, naturalHeight } = event.currentTarget
+              if (naturalHeight) setWatermarkImage({ url: watermarkUrl, aspect: naturalWidth / naturalHeight })
+            }}
+            style={{
+              ...layerPosition(watermarkPosition, '4%', watermarkPoint), opacity: watermarkOpacity / 100,
+              width: `${predictedLogoWidth * watermarkScale / 100}%`, maxHeight: `${maxLogoHeight}%`,
+            }} />
+        )}
 
-        {!playing && (
+        {mediaState !== 'ready' ? (
+          <div className="pointer-events-none absolute inset-0 grid place-items-center p-4 text-center text-sm text-ink-300" role="status">
+            {mediaState === 'loading' ? 'Preparando a prévia do vídeo…' : 'Não foi possível reproduzir a prévia.'}
+          </div>
+        ) : !playing && (
           <div className="pointer-events-none absolute inset-0 grid place-items-center">
             <span className="grid size-16 place-items-center rounded-full bg-ink-900/70 pl-1 text-2xl text-ink-100 backdrop-blur-[2px]">
               ▶
@@ -449,37 +684,77 @@ function SpeakerIcon({ silent, level }: { silent: boolean; level: number }) {
   )
 }
 
+function overlayTextStyle(scale: number, style?: CaptionStyle, color?: string | null): CSSProperties {
+  const factor = scale / 100
+  if (!style) return {
+    fontSize: `${2.9 * factor}cqh`, fontWeight: 600, color: color ?? '#fff',
+    textShadow: `0 ${factor}px ${3 * factor}px #000, 0 0 ${2 * factor}px #000`,
+  }
+  const preview = style.preview
+  const outlineWidth = preview.outlineWidth * factor
+  return {
+    fontFamily: preview.font === 'Anton' ? 'Anton, Impact, sans-serif' : 'Inter, sans-serif',
+    fontWeight: 400,
+    color: color ?? (preview.animation === 'karaoke' ? preview.accent ?? preview.primary : preview.primary),
+    fontSize: `min(${preview.sizeRatio * scale}cqh, ${9.5 * factor}cqw)`,
+    textTransform: preview.allCaps ? 'uppercase' : 'none',
+    textShadow: preview.boxed ? undefined
+      : `0 0 ${outlineWidth}px ${preview.outline}, 0 0 ${outlineWidth}px ${preview.outline}`,
+    backgroundColor: preview.boxed
+      ? `color-mix(in srgb, ${preview.boxColour} ${preview.boxOpacity * 100}%, transparent)` : undefined,
+    padding: preview.boxed ? `${6 * factor}px` : undefined,
+  }
+}
+
 /** Group words the way the ASS generator does, then show the active group. */
 function CaptionOverlay({
   words,
   time,
   style,
+  scale,
+  point,
+  color,
+  showSample,
+  controls,
 }: {
   words: Word[]
   time: number
   style: CaptionStyle | undefined
+  scale: number
+  point?: LayerPoint | null
+  color?: string | null
+  showSample: boolean
+  controls: HTMLAttributes<HTMLElement>
 }) {
   if (!style || words.length === 0) return null
 
   const groups = groupWords(words, style.preview.maxWords)
-  const active = groups.find((group) => time >= group[0].start && time <= group[group.length - 1].end)
+  const scales = style.preview.animation === 'scale' && Boolean(style.preview.accent)
+  const active = groups.find((group) => scales
+    ? group.some((word) => time >= word.start && time < word.end)
+    : time >= group[0].start && time < group[group.length - 1].end)
+    ?? (showSample ? groups.find(group => group[0].start > time) ?? groups.at(-1) : undefined)
   if (!active) return null
+  const activeIndex = active.reduce((last, word, index) =>
+    time >= word.start && time < word.end ? index : last, -1)
 
   const { primary, accent, allCaps, outlineWidth, boxed, marginRatio, sizeRatio } = style.preview
+  const x = (point?.[0] ?? 5000) / 100
 
   return (
-    <div
-      className="pointer-events-none absolute inset-x-0 flex justify-center px-[6%]"
-      style={{ bottom: `${marginRatio * 100}%` }}
-    >
-      <p
-        className="text-center leading-[1.15]"
+      <p {...controls}
+        className={`absolute w-max text-center leading-[1.15] ${controls.onPointerDown ? DRAGGABLE_LAYER : 'pointer-events-none'}`}
         style={{
+          left: `${x}%`,
+          ...(point
+            ? { top: `${point[1] / 100}%`, transform: 'translate(-50%, -100%)',
+                maxWidth: `min(calc(100cqw - 6cqh), ${2 * Math.min(x, 100 - x)}cqw)` }
+            : { bottom: `${marginRatio * 100}%`, transform: 'translateX(-50%)', maxWidth: '88%' }),
           fontFamily: style.preview.font === 'Anton' ? 'Anton, Impact, sans-serif' : undefined,
-          fontSize: `clamp(0.75rem, ${sizeRatio * 100}cqh, 4rem)`,
+          fontSize: `${sizeRatio * scale}cqh`,
           fontWeight: boxed || style.preview.font === 'Anton' ? 400 : 600,
           textTransform: allCaps ? 'uppercase' : 'none',
-          color: primary,
+          color: color ?? primary,
           textShadow: boxed
             ? undefined
             : `0 0 ${outlineWidth}px #000, 0 0 ${outlineWidth * 2}px #000`,
@@ -488,7 +763,7 @@ function CaptionOverlay({
         }}
       >
         {active.map((word, index) => {
-          const isActive = time >= word.start && time <= word.end
+          const isActive = index === activeIndex
           return (
             <span
               key={`${word.start}-${index}`}
@@ -505,7 +780,6 @@ function CaptionOverlay({
           )
         })}
       </p>
-    </div>
   )
 }
 
@@ -516,7 +790,8 @@ function groupWords(words: Word[], maxWords: number): Word[][] {
   for (const [index, word] of words.entries()) {
     if (current.length > 0) {
       const gap = word.start - current[current.length - 1].end
-      if (gap > 0.4 || current.length >= maxWords) {
+      if (gap > 0.4 || current.length >= maxWords
+          || current.map((item) => item.text).join(' ').length + word.text.length + 1 > 34) {
         groups.push(current)
         current = []
       }

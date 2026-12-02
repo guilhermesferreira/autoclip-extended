@@ -68,7 +68,10 @@ class WhisperSettings(BaseModel):
 class ClipSettings(BaseModel):
     min_duration_s: float = 20.0
     max_duration_s: float = 90.0
-    max_clips: int = 10
+    max_clips: int = Field(default=10, ge=1)
+    max_review_candidates: int = Field(default=15, ge=1)
+    max_speech_gap_s: float = Field(default=25, ge=0, le=60)
+    prompt_version: Literal["highlight_v1", "highlight_v2"] = "highlight_v1"
 
 
 class IngestSettings(BaseModel):

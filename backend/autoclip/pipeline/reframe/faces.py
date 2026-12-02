@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -90,6 +90,7 @@ def sample_faces(
     end_s: float | None = None,
     sample_fps: float = DEFAULT_SAMPLE_FPS,
     max_faces: int = MAX_FACES,
+    corners: bool = False,
 ) -> list[FaceObservation]:
     """Sample the video and return every face observed, in clip-relative time.
 
@@ -114,7 +115,7 @@ def sample_faces(
 
     options = FaceLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(model_file)),
-        running_mode=RunningMode.VIDEO,
+        running_mode=RunningMode.IMAGE if corners else RunningMode.VIDEO,
         num_faces=max_faces,
         min_face_detection_confidence=0.4,
         min_tracking_confidence=0.4,
@@ -122,8 +123,26 @@ def sample_faces(
 
     observations: list[FaceObservation] = []
 
-    with FaceLandmarker.create_from_options(options) as landmarker:
+    try:
+        landmarker = FaceLandmarker.create_from_options(options)
+    except OSError as exc:
+        raise FaceDetectionUnavailable(f"MediaPipe native library could not load: {exc}") from exc
+
+    with landmarker:
         for timestamp, frame, width, height in _iter_frames(cv2, video, start_s, end_s, sample_fps):
+            if corners:
+                tile_w, tile_h = round(width * 0.30), round(height * 0.32)
+                for x in (0, width - tile_w):
+                    for y in (0, height - tile_h):
+                        patch = frame[y : y + tile_h, x : x + tile_w].copy()
+                        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=patch)
+                        for landmarks in landmarker.detect(image).face_landmarks or []:
+                            obs = _to_observation(landmarks, timestamp, tile_w, tile_h)
+                            if obs:
+                                observations.append(
+                                    replace(obs, cx=obs.cx + x, cy=obs.cy + y, eye_y=obs.eye_y + y)
+                                )
+                continue
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
             # VIDEO mode demands monotonically increasing integer milliseconds.
             result = landmarker.detect_for_video(image, int(timestamp * 1000))

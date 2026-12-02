@@ -20,7 +20,7 @@ import logging
 from dataclasses import dataclass
 
 from .prepare import Silence
-from .transcript import Transcript
+from .transcript import Transcript, unfinished
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +43,7 @@ SILENCE_TAIL_S = 0.28
 #: Never cut closer than this to the edge of a detected silence — silence
 #: detection has hysteresis, and the true edge sits slightly inside.
 SILENCE_MARGIN_S = 0.04
+END_LOOKAHEAD_S = 14.0
 
 
 @dataclass
@@ -65,6 +66,7 @@ def refine(
     silences: list[Silence] | None = None,
     min_duration_s: float = 20.0,
     max_duration_s: float = 90.0,
+    preserve_selection: bool = False,
 ) -> Boundary | None:
     """Refine a proposed word range into a cuttable boundary.
 
@@ -77,6 +79,30 @@ def refine(
     """
     if not transcript.words:
         return None
+
+    if preserve_selection:
+        # Snap inward only. A short proposal needs a new editorial decision,
+        # rather than unrelated speech appended to reach the minimum.
+        start_s, end_s = transcript.time_range(start_word, end_word)
+        if not min_duration_s <= end_s - start_s <= max_duration_s:
+            return None
+        snapped_start = max(start_word, snap_start_to_sentence(transcript, start_word))
+        snapped_end = min(end_word, snap_end_to_sentence(transcript, end_word))
+        if snapped_start < snapped_end:
+            left, right = transcript.time_range(snapped_start, snapped_end)
+            if left - start_s <= 1.25 and end_s - right <= 1.25 and right - left >= min_duration_s:
+                start_word, end_word, start_s, end_s = snapped_start, snapped_end, left, right
+        end_word = natural_end(transcript, start_word, end_word, min_duration_s, max_duration_s)
+        end_s = transcript.words[end_word].end
+        lead = align_start(start_s, silences or [])
+        tail = align_end(end_s, silences or [])
+        if start_word > 0:
+            lead = max(lead, min(start_s, transcript.words[start_word - 1].end))
+        if end_word + 1 < len(transcript.words):
+            tail = min(tail, max(end_s, transcript.words[end_word + 1].start))
+        if tail - lead > max_duration_s:
+            lead, tail = start_s, end_s
+        return Boundary(lead, tail, start_word, end_word)
 
     last_index = len(transcript.words) - 1
     start_word = max(0, min(start_word, last_index))
@@ -103,6 +129,44 @@ def refine(
     return Boundary(
         start_s=max(0.0, start_s), end_s=end_s, start_word=start_word, end_word=end_word
     )
+
+
+def natural_end(
+    transcript: Transcript,
+    first: int,
+    last: int,
+    minimum: float,
+    maximum: float,
+) -> int:
+    """Finish adjacent speech within a small time budget, never across dead air."""
+    words = transcript.words
+    if words[last].ends_sentence or last + 1 == len(words):
+        return last
+    if transcript.pause_before(last + 1) >= 0.9 and not unfinished(words[last].text):
+        return last
+    latest = min(words[first].start + maximum, words[last].end + END_LOOKAHEAD_S)
+    earlier_pause = None
+    for index in range(last + 1, len(words)):
+        word = words[index]
+        if word.end > latest or transcript.pause_before(index) > 2.5:
+            break
+        if word.ends_sentence or index + 1 == len(words):
+            return index
+        if unfinished(word.text) or word.text.casefold().strip(",;") in {"ó", "olha", "pera"}:
+            continue
+        pause = transcript.pause_before(index + 1)
+        if pause >= 0.9:
+            return index
+        if pause >= 0.45 and earlier_pause is None:
+            earlier_pause = index
+    if earlier_pause is not None:
+        return earlier_pause
+    for index in range(last - 1, first, -1):
+        if words[index].end < max(words[first].start + minimum, words[last].end - 4):
+            break
+        if words[index].ends_sentence:
+            return index
+    return last
 
 
 # --------------------------------------------------------------------------

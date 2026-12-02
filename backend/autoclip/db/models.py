@@ -141,6 +141,12 @@ class Clip:
     status: ClipStatus = "candidate"
     user_trimmed: bool = False
     created_at: str = field(default_factory=utcnow)
+    descriptive_title: str = ""
+    title_suggestions: list[str] = field(default_factory=list)
+    editorial_state: Literal["legacy", "approved", "pending"] = "legacy"
+    editorial_assessed: bool = False
+    manual_score: int | None = None
+    manually_created: bool = False
 
     @property
     def duration_s(self) -> float:
@@ -148,6 +154,7 @@ class Clip:
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Clip:
+        columns = set(row.keys())
         return cls(
             id=row["id"],
             job_id=row["job_id"],
@@ -163,6 +170,16 @@ class Clip:
             status=row["status"],
             user_trimmed=bool(row["user_trimmed"]),
             created_at=row["created_at"],
+            descriptive_title=row["descriptive_title"] or row["title"],
+            title_suggestions=json.loads(row["title_suggestions_json"]),
+            editorial_state=row["editorial_state"] if "editorial_state" in columns else "legacy",
+            editorial_assessed=bool(row["editorial_assessed"])
+            if "editorial_assessed" in columns
+            else row["score"] > 0,
+            manual_score=row["manual_score"] if "manual_score" in columns else None,
+            manually_created=bool(row["manually_created"])
+            if "manually_created" in columns
+            else False,
         )
 
 
@@ -184,6 +201,26 @@ class ClipEdit:
             ratio=row["ratio"],
             updated_at=row["updated_at"],
         )
+
+
+@dataclass
+class ClipAppearance:
+    caption_scale: int = 100
+    overlay_text: str = ""
+    watermark_png: bytes | None = None
+    captions_enabled: bool = True
+    overlay_position: str = "default"
+    watermark_position: str = "bottom-right"
+    overlay_style: str = "default"
+    overlay_opacity: int = 100
+    watermark_opacity: int = 100
+    overlay_scale: int = 100
+    watermark_scale: int = 100
+    overlay_xy: tuple[int, int] | None = None
+    watermark_xy: tuple[int, int] | None = None
+    caption_xy: tuple[int, int] | None = None
+    caption_color: str | None = None
+    overlay_color: str | None = None
 
 
 @dataclass

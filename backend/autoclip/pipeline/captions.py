@@ -13,12 +13,14 @@ it's why event counts look high relative to word counts.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+import math
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pysubs2
 
-from .transcript import Word
+from .transcript import Word, unfinished
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +31,50 @@ FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 DEFAULT_MAX_WORDS = 4
 #: A pause longer than this ends a caption group regardless of word count.
 DEFAULT_MAX_GAP_S = 0.4
+MAX_CAPTION_CHARS = 34
+DISCOURSE_STARTS = (
+    "pera aí",
+    "é que",
+    "primeira coisa",
+    "vamos lá",
+    "outra coisa",
+    "por outro lado",
+)
+
+
+def normalize_words(words: list[Word], start: float, end: float) -> list[Word]:
+    """Project ASR words onto the cut without changing the stored transcript."""
+    visible = [
+        w
+        for w in words
+        if w.end >= start
+        and w.start < end
+        and w.text.strip()
+        and (w.end > start or w.start >= start)
+    ]
+    result = []
+    capitalize = True
+    for i, word in enumerate(visible):
+        following = visible[i + 1] if i + 1 < len(visible) else None
+        left = max(start, word.start)
+        right = min(end, word.end, following.start if following else end)
+        text = word.text.strip()
+        if capitalize:
+            text = re.sub(r"[^\W\d_]", lambda match: match.group().upper(), text, count=1)
+        next_phrase = " ".join(w.text.strip().casefold() for w in visible[i + 1 : i + 4])
+        if (
+            following
+            and following.start - word.end >= 0.65
+            and not word.ends_clause
+            and not unfinished(text)
+            and any(next_phrase.startswith(x) for x in DISCOURSE_STARTS)
+        ):
+            text += "."
+        normalized = replace(word, text=text, start=left, end=max(left, right))
+        result.append(normalized)
+        capitalize = normalized.ends_sentence
+    return result
+
 
 #: Reference canvas. Styles are authored against this and scaled to the real
 #: output size, so a preset looks identical at 9:16, 1:1, and 16:9.
@@ -217,9 +263,27 @@ def group_words(
     for index, word in enumerate(words):
         if current:
             gap = word.start - current[-1].end
-            if gap > max_gap_s or len(current) >= max_words:
-                groups.append(CaptionGroup(words=current))
-                current = []
+            if (
+                gap > max_gap_s
+                or len(current) >= max_words
+                or (
+                    sum(len(w.text.strip()) + 1 for w in current) + len(word.text.strip())
+                    > MAX_CAPTION_CHARS
+                )
+            ):
+                if (
+                    gap <= max_gap_s
+                    and len(current) > 2
+                    and unfinished(current[-1].text)
+                    and max_words > 1
+                    and not current[-2].ends_clause
+                ):
+                    carry = current.pop()
+                    groups.append(CaptionGroup(words=current))
+                    current = [carry]
+                else:
+                    groups.append(CaptionGroup(words=current))
+                    current = []
 
         current.append(word)
 
@@ -248,6 +312,8 @@ def build_ass(
     width: int,
     height: int,
     time_offset_s: float = 0.0,
+    clip_end_s: float | None = None,
+    position: tuple[int, int] | None = None,
 ) -> pysubs2.SSAFile:
     """Build an ASS subtitle file for a clip.
 
@@ -266,6 +332,8 @@ def build_ass(
     scale = height / REFERENCE_HEIGHT
     subs.styles[STYLE_NAME] = _build_ass_style(style, height=height, scale=scale)
 
+    if clip_end_s is not None:
+        words = normalize_words(words, time_offset_s, clip_end_s)
     groups = group_words(words, max_words=style.max_words)
 
     for group in groups:
@@ -276,6 +344,25 @@ def build_ass(
         else:
             subs.events.append(_static_event(group, style, time_offset_s))
 
+    if position is not None:
+        x, y = (
+            round(axis * size / 10_000)
+            for axis, size in zip(position, (width, height), strict=True)
+        )
+        # Keep the same anchor as phrases change, and wrap in the space around it.
+        layout = subs.styles[STYLE_NAME]
+        margin = max(layout.marginl, math.ceil(abs(width / 2 - x)))
+        layout.marginl = layout.marginr = min(margin, max(0, width // 2 - 1))
+        anchor = rf"{{\pos({x},{y})}}"
+        for event in subs.events:
+            event.text = anchor + event.text
+
+    if clip_end_s is not None:
+        # ASS stores centiseconds. Round inward before serialization.
+        for event in subs.events:
+            event.start = math.ceil(event.start / 10) * 10
+            event.end = event.end // 10 * 10
+        subs.events = [event for event in subs.events if event.end > event.start]
     return subs
 
 
@@ -358,11 +445,10 @@ def _per_word_events(
             else:
                 rendered.append(text)
 
-        # Hold the last word until the group ends so the caption doesn't blink
-        # out early when a word's measured end precedes the next word's start.
-        end = word.end if active + 1 < len(group.words) else group.end
-        next_start = group.words[active + 1].start if active + 1 < len(group.words) else end
-        events.append(_event(word.start, max(end, next_start), " ".join(rendered), offset))
+        next_start = group.words[active + 1].start if active + 1 < len(group.words) else word.end
+        end = min(word.end, next_start)
+        if word.start < end:
+            events.append(_event(word.start, end, " ".join(rendered), offset))
 
     return events
 
@@ -375,18 +461,38 @@ def write_ass(
     width: int,
     height: int,
     time_offset_s: float = 0.0,
+    clip_end_s: float | None = None,
+    position: tuple[int, int] | None = None,
 ) -> Path:
     """Render captions to an .ass file and return its path."""
-    subs = build_ass(words, style, width=width, height=height, time_offset_s=time_offset_s)
+    subs = build_ass(
+        words,
+        style,
+        width=width,
+        height=height,
+        time_offset_s=time_offset_s,
+        clip_end_s=clip_end_s,
+        position=position,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     subs.save(str(path), encoding="utf-8")
     return path
 
 
-def write_srt(path: Path, words: list[Word], *, time_offset_s: float = 0.0) -> Path:
+def write_srt(
+    path: Path,
+    words: list[Word],
+    *,
+    time_offset_s: float = 0.0,
+    clip_end_s: float | None = None,
+) -> Path:
     """Write a plain .srt sidecar — for platforms that want an upload-time file."""
     subs = pysubs2.SSAFile()
+    if clip_end_s is not None:
+        words = normalize_words(words, time_offset_s, clip_end_s)
     for group in group_words(words, max_words=8):
+        if clip_end_s is not None and group.start >= group.end:
+            continue
         subs.events.append(
             pysubs2.SSAEvent(
                 start=pysubs2.make_time(s=max(0.0, group.start - time_offset_s)),

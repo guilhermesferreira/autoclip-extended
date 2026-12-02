@@ -30,6 +30,16 @@ export function Ingest() {
 
   const start = useCallback(
     async (kind: 'url' | 'file', run: () => Promise<{ id: string }>) => {
+      const limits = [overrides.max_clips, overrides.max_review_candidates]
+      if (limits.some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 1))) {
+        setError(new Error("Use um número inteiro positivo para cada limite de cortes."))
+        return
+      }
+      if (overrides.min_duration_s !== undefined && overrides.max_duration_s !== undefined
+          && overrides.min_duration_s >= overrides.max_duration_s) {
+        setError(new Error("A duração mínima precisa ser menor que a máxima."))
+        return
+      }
       setBusy(kind)
       setError(null)
       try {
@@ -242,13 +252,14 @@ function AdvancedOptions({
               ]}
             />
             <NumberField
-              label="Max clips"
+              label="Máximo de destaques recomendados"
               value={overrides.max_clips}
               placeholder="10"
               min={1}
-              max={50}
               onChange={(v) => set('max_clips', v)}
             />
+            <NumberField label="Máximo de candidatos para revisão" value={overrides.max_review_candidates}
+              placeholder="15" min={1} onChange={(v) => set('max_review_candidates', v)} />
             <div className="grid grid-cols-2 gap-4">
               <NumberField
                 label="Min length (s)"
@@ -329,7 +340,7 @@ function NumberField({
   value: number | undefined
   placeholder: string
   min: number
-  max: number
+  max?: number
   onChange: (value: number | undefined) => void
 }) {
   return (

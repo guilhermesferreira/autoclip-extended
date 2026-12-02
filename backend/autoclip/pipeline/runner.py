@@ -14,8 +14,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
+import time
+import wave
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .. import paths
@@ -24,8 +27,8 @@ from ..config import load as load_settings
 from ..db import store
 from ..db.models import Clip, Export, Job, Source, new_id, utcnow
 from ..db.models import Transcript as TranscriptRow
-from ..providers import build_provider, detection_config
-from . import Stage, captions, export, ffmpeg, highlights, prepare, transcribe
+from ..providers import ProviderError, build_provider, detection_config
+from . import Stage, activity, captions, export, ffmpeg, headlines, highlights, prepare, transcribe
 from .prepare import Silence
 from .reframe import ReframeConfig, build_crop_path
 from .reframe.croppath import CropPath
@@ -115,7 +118,15 @@ class PipelineRunner:
     ) -> None:
         self.job = job
         self.source = source
-        self.settings = settings or load_settings()
+        if settings is not None:
+            self.settings = settings
+        else:
+            current = load_settings()
+            if job.settings:
+                self.settings = Settings.model_validate({**current.model_dump(), **job.settings})
+                self.settings._fallback_secrets = current._fallback_secrets.copy()
+            else:
+                self.settings = current
         self.on_progress = on_progress
         self._is_cancelled = is_cancelled or (lambda: False)
         self.workspace = JobWorkspace(job.id)
@@ -177,9 +188,25 @@ class PipelineRunner:
             transcript = self._stage_transcribe(audio)
             silences = self._load_or_detect_silences(audio)
             clips = await self._stage_highlights(transcript, silences)
-            crop_paths = self._stage_reframe(clips, transcript)
-            self._stage_captions(clips, transcript)
-            self._stage_export(clips, transcript, crop_paths)
+            if not clips:
+                message = (
+                    "Nenhum momento autossuficiente passou na avaliação editorial deste vídeo."
+                )
+                self._emit(Stage.HIGHLIGHTS, 1.0, message, overall=1.0)
+                store.update_job(
+                    self.job.id, status="done", progress=1.0, error=message, finished_at=utcnow()
+                )
+                return []
+            review_only = self.settings.clips.prompt_version == "highlight_v2"
+            automatic = [
+                clip
+                for clip in clips
+                if clip.status == "kept" or not review_only and clip.editorial_state != "pending"
+            ]
+            if automatic:
+                crop_paths = self._stage_reframe(automatic, transcript)
+                self._stage_captions(automatic, transcript)
+                self._stage_export(automatic, transcript, crop_paths)
         except JobCancelled:
             store.update_job(self.job.id, status="cancelled", finished_at=utcnow(), progress=0.0)
             raise
@@ -208,9 +235,6 @@ class PipelineRunner:
                 duration_s=self.source.duration_s,
                 on_progress=self._stage_progress(stage),
             )
-
-        if self.source.has_video and not self.workspace.thumbnails.exists():
-            prepare.generate_thumbnails(source_path, self.workspace.thumbnails)
 
         self._finish_stage(stage)
         return self.workspace.audio
@@ -285,6 +309,33 @@ class PipelineRunner:
         config = detection_config(self.settings)
 
         self._emit(stage, 0.0, f"Finding highlights with {provider.name}")
+        measurements = []
+        started = time.monotonic()
+        if config.prompt_version == "highlight_v2":
+            try:
+                measurements = await asyncio.to_thread(
+                    activity.scan,
+                    Path(self.source.path),
+                    self.workspace.audio,
+                    self.workspace.root / "activity.json",
+                    video=self.source.has_video,
+                )
+            except (
+                OSError,
+                ValueError,
+                wave.Error,
+                subprocess.TimeoutExpired,
+                ffmpeg.FFmpegError,
+            ) as exc:
+                log.warning(
+                    "Activity unavailable job=%s reason=%s", self.job.id, type(exc).__name__
+                )
+        log.info(
+            "Editorial phase job=%s phase=activity seconds=%.3f",
+            self.job.id,
+            time.monotonic() - started,
+        )
+        started = time.monotonic()
         clips = await highlights.detect(
             transcript,
             provider,
@@ -292,9 +343,115 @@ class PipelineRunner:
             job_id=self.job.id,
             silences=silences,
             on_progress=self._stage_progress(stage),
+            activity=measurements,
+            checkpoint_path=self.workspace.root / "editorial.sqlite3",
         )
 
+        log.info(
+            "Editorial phase job=%s phase=audit seconds=%.3f",
+            self.job.id,
+            time.monotonic() - started,
+        )
+        started = time.monotonic()
         store.replace_clips(self.job.id, clips)
+        from . import editorial, scene_context
+
+        title_slots = asyncio.Semaphore(1 if provider.name == "ollama" else 3)
+        visual_budget = 6
+
+        async def add_titles(clip: Clip) -> None:
+            nonlocal visual_budget
+            async with title_slots:
+                self._check_cancelled()
+                words = transcript.words[clip.start_word : clip.end_word + 1]
+                context = ""
+                if (
+                    config.prompt_version == "highlight_v2"
+                    and config.max_review_candidates is not None
+                ):
+                    checked = await editorial.verify_recommendation(
+                        clip,
+                        transcript,
+                        provider,
+                        replace(config, job_id=self.job.id),
+                    )
+                    if (
+                        checked.editorial_state == "pending"
+                        and self.source.has_video
+                        and visual_budget > 0
+                    ):
+                        visual_budget -= 1
+                        context = await scene_context.describe(
+                            Path(self.source.path),
+                            clip.start_s,
+                            clip.end_s,
+                            self.workspace.root / "visual-context",
+                            provider,
+                            replace(config, job_id=self.job.id),
+                            speech=[word.text.strip() for word in words],
+                        )
+                        if context:
+                            checked = await editorial.verify_recommendation(
+                                clip,
+                                transcript,
+                                provider,
+                                replace(config, job_id=self.job.id),
+                                scene=context,
+                            )
+                    if (
+                        checked.editorial_state != clip.editorial_state
+                        or checked.reason != clip.reason
+                    ):
+                        store.save_editorial_review([clip], [checked])
+                        clip.editorial_state, clip.reason = checked.editorial_state, checked.reason
+                    if checked.editorial_state != "approved":
+                        return
+                try:
+                    before, speech, after = headlines.speech_context(
+                        transcript, clip.start_s, clip.end_s
+                    )
+                    title_config = replace(config, job_id=self.job.id)
+                    arguments = {
+                        "clip_id": clip.id,
+                        "before": before,
+                        "speech": speech,
+                        "after": after,
+                        "original": clip.descriptive_title,
+                    }
+                    titles = await headlines.generate(
+                        provider, title_config, **arguments, scene=context
+                    )
+                    if not titles and visual_budget > 0 and self.source.has_video:
+                        visual_budget -= 1
+                        context = await scene_context.describe(
+                            Path(self.source.path),
+                            clip.start_s,
+                            clip.end_s,
+                            self.workspace.root / "visual-context",
+                            provider,
+                            replace(config, job_id=self.job.id),
+                            speech=[word.text.strip() for word in words],
+                        )
+                        if context:
+                            titles = await headlines.generate(
+                                provider, title_config, **arguments, scene=context
+                            )
+                except ProviderError as exc:
+                    log.warning(
+                        "Title generation job=%s clip=%s reason=%s", self.job.id, clip.id, exc.code
+                    )
+                    return
+                if titles and store.save_title_suggestions(clip, titles):
+                    clip.title_suggestions = titles
+
+        recommended = [clip for clip in clips if clip.editorial_state == "approved"]
+        for offset in range(0, len(recommended), 24):
+            await asyncio.gather(*(add_titles(clip) for clip in recommended[offset : offset + 24]))
+        log.info(
+            "Editorial phase job=%s phase=recommendations_and_titles seconds=%.3f",
+            self.job.id,
+            time.monotonic() - started,
+        )
         self._finish_stage(stage)
         return clips
 
@@ -380,6 +537,7 @@ class PipelineRunner:
                 words=words,
                 style=style,
                 ratio=ratio,
+                title=clip.title,
             )
 
             def clip_progress(fraction: float, i: int = index) -> None:
